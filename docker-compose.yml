@@ -13,24 +13,34 @@ services:
       # Must be reachable *from the phone container*; a real handset on the LAN
       # would use the host LAN IP instead.
       SIP_ADVERTISE_HOST: ${SIP_ADVERTISE_HOST:-console}
+      # The gateway is the original INVITE receiver; CANCEL and non-2xx ACK
+      # keep going here.
       PHONE_SIP_HOST: phone
       PHONE_SIP_PORT: "5060"
       PHONE_HTTP_URL: http://phone:8080
+      # The Contact answering endpoint (extension) for the API proxy endpoint.
+      EXTENSION_HTTP_URL: http://extension:8080
     depends_on:
       phone:
         condition: service_healthy
 
+  # Mock SIP gateway: receives the INVITE/CANCEL from the console and returns
+  # 100/180/200 whose Contact points at the separate `extension` handset.
   phone:
     build:
       context: .
       dockerfile: docker/phone.Dockerfile
+    container_name: sipconsole-gateway
     ports:
       - "8080:8080"
       - "5061:5060/udp"
     environment:
       PHONE_SIP_HOST: 0.0.0.0
       PHONE_SIP_PORT: "5060"
-      PHONE_CONTACT_HOST: ${PHONE_CONTACT_HOST:-phone}
+      # The 200 Contact carries the extension's answering address.  The
+      # console must send 2xx ACKs and BYE directly here (no Record-Route).
+      PHONE_CONTACT_HOST: ${PHONE_CONTACT_HOST:-extension}
+      PHONE_CONTACT_PORT: "5060"
       # Demo defaults: ring after 0.2 s, answer after 1.0 s, retransmit 200 twice.
       # scripts/demo.py overrides these via POST /scenario at run time.
       PHONE_PROVISIONAL_DELAY: "0.2"
@@ -41,6 +51,31 @@ services:
       PHONE_ANSWER_AFTER_CANCEL: "0"
       # Delay before the 487 that terminates a CANCELed INVITE.
       PHONE_CANCEL_FINAL_DELAY: "0.5"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  # Mock extension / answering endpoint: only receives the Contact-routed
+  # 2xx ACKs and the BYE (and answers BYE with 200).  Its HTTP log on 8081
+  # proves where the console actually sent the dialog signaling.
+  extension:
+    build:
+      context: .
+      dockerfile: docker/phone.Dockerfile
+    container_name: sipconsole-extension
+    ports:
+      - "8081:8080"
+      - "5062:5060/udp"
+    environment:
+      PHONE_SIP_HOST: 0.0.0.0
+      PHONE_SIP_PORT: "5060"
+      PHONE_CONTACT_HOST: extension
+      PHONE_CONTACT_PORT: "5060"
+      PHONE_PROVISIONAL_DELAY: "0.1"
+      PHONE_FINAL_DELAY: "0.2"
     healthcheck:
       test: ["CMD", "python", "-c",
              "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/health')"]

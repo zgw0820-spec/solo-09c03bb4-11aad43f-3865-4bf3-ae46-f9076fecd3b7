@@ -281,8 +281,15 @@ def make_response(
 
 def make_ack_for_2xx(invite_200: SipMessage, *, advertise_host: str,
                      advertise_port: int, branch: str | None = None,
+                     cseq_num: int | None = None,
                      body: str = "") -> SipMessage:
-    """Build the ACK for a 2xx INVITE response (new branch, not a transaction)."""
+    """Build the ACK for a 2xx INVITE response.
+
+    Per RFC 3261 the ACK for a 2xx is a new transaction (fresh Via branch)
+    sent to the Contact address carried by the 200 (no Record-Route hops).
+    Its CSeq keeps the INVITE sequence number but the method is ``ACK`` --
+    never the ``INVITE`` method copied from the response's CSeq header.
+    """
     contact = invite_200.get("Contact") or invite_200.get("m")
     target = contact_uri(contact) or invite_200.get("To", "")
     ack = SipMessage(is_request=True, method="ACK", uri=target, body=body)
@@ -291,10 +298,14 @@ def make_ack_for_2xx(invite_200: SipMessage, *, advertise_host: str,
         f"SIP/2.0/UDP {advertise_host}:{advertise_port};branch={branch or make_branch()}",
     )
     ack.add_header("Max-Forwards", "70")
-    for name in ("From", "To", "Call-ID", "CSeq"):
+    for name in ("From", "To", "Call-ID"):
         value = invite_200.get(name)
         if value:
             ack.add_header(name, value)
+    if cseq_num is None:
+        cseq = invite_200.cseq
+        cseq_num = cseq[0] if cseq else 1
+    ack.add_header("CSeq", f"{cseq_num} ACK")
     ack.add_header("Content-Length", str(len(body.encode("utf-8"))))
     return ack
 

@@ -12,13 +12,27 @@ Design notes
 * Hanging up a call that has a provisional response but no final response
   sends CANCEL.  A 200 to CANCEL only confirms the CANCEL request; the INVITE's
   final response (487 or, in a race, 200) is still processed.
-* A 200 (or retransmitted 200) to the INVITE is always ACKed.  When the call
-  was already hung up, exactly one BYE is started per dialog.
+* Routing without Record-Route (IPv4 SIP/UDP)::
+
+      console --INVITE/CANCEL/ACK(non-2xx)--> original INVITE receiver (gateway)
+      console --ACK per 200 / BYE------------> Contact address in the 200 (extension)
+
+  The Contact host is resolved asynchronously, per call; the result is cached
+  on that ``Call`` only and never shared with (or inherited by) a redial.  A
+  failed resolution is surfaced in the call query and the ACK jobs stay queued;
+  every later 200 retransmission re-triggers the delivery pump, which retries
+  resolution and flushes all retained ACKs.
+* Each received 200 copy produces exactly one ACK (``CSeq: <invite-n> ACK``),
+  sent to the resolved Contact address.  For a hung-up dialog the single BYE
+  to the same address is only started *after* the first ACK has been handed to
+  the UDP transport.
+* CANCEL and ACK for non-2xx finals keep going to the original INVITE receiver.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import socket
 import time
@@ -62,6 +76,21 @@ class Call:
     bye_branch: str | None = None
     bye_cseq: int | None = None
     dialog_contact: str | None = None
+    # Routing destinations.  ``gateway_addr`` is the original INVITE receiver
+    # (CANCEL / non-2xx ACK stay there); the 200 Contact describes the actual
+    # answering endpoint and is where 2xx ACKs and the BYE are sent.
+    gateway_addr: tuple[str, int] | None = None
+    contact_uri: str | None = None
+    contact_host: str | None = None
+    contact_port: int | None = None
+    dialog_addr: tuple[str, int] | None = None
+    contact_resolve_error: str | None = None
+    contact_resolved_at: float | None = None
+    # One entry per received 200 copy whose ACK has not been delivered yet.
+    # Retained across resolution failures and flushed by the delivery pump.
+    pending_ack_responses: list[sip.SipMessage] = field(default_factory=list)
+    # Serialises the per-call ACK/BYE pump so ACK-before-BYE ordering holds.
+    delivery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     invitation: sip.SipMessage | None = None
     final_response: sip.SipMessage | None = None
     created_at: float = field(default_factory=time.time)
@@ -72,7 +101,12 @@ class Call:
     def ended(self) -> bool:
         return self.state in ("ended", "failed")
 
-    def event(self, direction: str, summary: str, wire: str | None = None) -> None:
+    @property
+    def ack_pending(self) -> int:
+        return len(self.pending_ack_responses)
+
+    def event(self, direction: str, summary: str, wire: str | None = None,
+              to_addr: str | None = None) -> None:
         self.updated_at = time.time()
         entry: dict[str, Any] = {
             "at": round(self.updated_at - self.created_at, 4),
@@ -81,6 +115,8 @@ class Call:
         }
         if wire is not None:
             entry["wire"] = wire
+        if to_addr is not None:
+            entry["to"] = to_addr
         self.events.append(entry)
 
     def snapshot(self) -> dict[str, Any]:
@@ -96,6 +132,16 @@ class Call:
             "cancel_confirmed": self.cancel_confirmed,
             "ack_count": self.ack_count,
             "bye_count": self.bye_count,
+            "gateway_addr": (f"{self.gateway_addr[0]}:{self.gateway_addr[1]}"
+                             if self.gateway_addr else None),
+            "contact_uri": self.contact_uri,
+            "contact_host": self.contact_host,
+            "contact_port": self.contact_port,
+            "contact_addr": (f"{self.dialog_addr[0]}:{self.dialog_addr[1]}"
+                            if self.dialog_addr else None),
+            "contact_resolve_error": self.contact_resolve_error,
+            "contact_resolved_at": self.contact_resolved_at,
+            "ack_pending": self.ack_pending,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
             "events": list(self.events),
@@ -112,6 +158,7 @@ class Dialer:
         self._next_call_no = 1
         self._phone_ip: str | None = None
         self._phone_port: int | None = None
+        self._pump_tasks: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -123,6 +170,11 @@ class Dialer:
         self.transport = transport  # type: ignore[assignment]
 
     async def stop(self) -> None:
+        for task in list(self._pump_tasks):
+            task.cancel()
+        if self._pump_tasks:
+            await asyncio.gather(*self._pump_tasks, return_exceptions=True)
+        self._pump_tasks.clear()
         if self.transport is not None:
             self.transport.close()
             self.transport = None
@@ -167,14 +219,32 @@ class Dialer:
             self._phone_ip, self._phone_port = sockaddr[0], sockaddr[1]
         return self._phone_ip, self._phone_port or self.config.phone_port
 
+    async def resolve_contact(self, host: str, port: int) -> tuple[str, int]:
+        """Resolve a 200-Contact hostname to an IPv4 UDP address.
+
+        Runs the blocking resolver in the event loop's default executor, so a
+        slow/failing lookup never stalls the API or the seat.  Overridable in
+        tests to inject deterministic resolution failures/recovery.
+        """
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(
+            host, port, type=socket.SOCK_DGRAM, family=socket.AF_INET,
+        )
+        if not infos:
+            raise socket.gaierror(f"no IPv4 address for Contact host {host!r}")
+        sockaddr = infos[0][4]
+        return sockaddr[0], int(sockaddr[1])
+
     def _send(self, message: sip.SipMessage, *, addr: tuple[str, int] | None = None,
               call: Call | None = None, direction: str = "out") -> None:
         if self.transport is None:
             raise RuntimeError("dialer UDP transport not started")
+        target = addr if addr is not None else self._phone_addr()
         data = message.to_bytes()
-        self.transport.sendto(data, addr if addr is not None else self._phone_addr())
+        self.transport.sendto(data, target)
         if call is not None:
-            call.event(direction, message.first_line(), message.to_wire())
+            call.event(direction, message.first_line(), message.to_wire(),
+                       to_addr=f"{target[0]}:{target[1]}")
 
     def _phone_addr(self) -> tuple[str, int]:
         if self._phone_ip is None:
@@ -205,7 +275,8 @@ class Dialer:
         call_no = self._next_call_no
         self._next_call_no += 1
         adv = self._advertise_sip()
-        phone_uri = f"sip:{number}@{self._phone_ip}:{self._phone_port}"
+        gateway_addr = self._phone_addr()
+        phone_uri = f"sip:{number}@{gateway_addr[0]}:{gateway_addr[1]}"
         call = Call(
             call_no=call_no,
             number=number,
@@ -214,6 +285,7 @@ class Dialer:
             to_header=f"<{phone_uri}>",
             invite_uri=phone_uri,
             invite_branch=sip.make_branch(),
+            gateway_addr=gateway_addr,
         )
         invite = sip.SipMessage(is_request=True, method="INVITE", uri=phone_uri)
         invite.add_header(
@@ -231,8 +303,9 @@ class Dialer:
         self.calls[call_no] = call
         self.by_call_id[call.call_id] = call
         self.current_call_no = call_no
-        self._send(invite, call=call)
-        log.info("call %s dialled %s (Call-ID %s)", call_no, number, call.call_id)
+        self._send(invite, addr=call.gateway_addr, call=call)
+        log.info("call %s dialled %s (Call-ID %s -> gateway %s)",
+                 call_no, number, call.call_id, call.gateway_addr)
         return call
 
     def hangup(self, call_no: int) -> Call:
@@ -247,8 +320,11 @@ class Dialer:
         call.hung_up = True
         self._free_seat(call)
         if call.state == "answered":
-            call.state = "bye_pending"
-            self._send_bye(call)
+            # First ACK for the 200 has usually already gone out; the pump
+            # also drains any ACKs still queued (e.g. a 200 retransmission
+            # racing the hangup) before starting the single BYE.
+            call.event("state", "hangup requested while answered -> BYE queued")
+            self._schedule_delivery_pump(call)
         elif call.provisional_received and not call.final_received \
                 and not call.cancel_sent:
             self._send_cancel(call)
@@ -257,6 +333,10 @@ class Dialer:
             # response; send it as soon as one arrives (see _on_invite_response).
             call.state = "hangup_pending"
             call.event("state", "hangup_pending (awaiting provisional/final)")
+        else:
+            # A final 200 was already handled by the delivery pump (or is in
+            # flight): the pump's BYE gating sees call.hung_up and sends it.
+            self._schedule_delivery_pump(call)
         return call
 
     # ------------------------------------------------------------------ CANCEL / ACK / BYE builders
@@ -277,20 +357,127 @@ class Dialer:
         cancel.add_header("Content-Length", "0")
         call.cancel_sent = True
         call.state = "cancelling"
-        self._send(cancel, call=call)
-        log.info("call %s CANCEL sent", call.call_no)
+        self._send(cancel, addr=call.gateway_addr, call=call)
+        log.info("call %s CANCEL sent to gateway %s", call.call_no, call.gateway_addr)
 
-    def _ack_2xx(self, call: Call, response: sip.SipMessage) -> None:
+    # ------------------------------------------------------------------ 2xx delivery
+    def _learn_contact(self, call: Call, response: sip.SipMessage) -> None:
+        """Extract the dialog target (extension Contact) from a 200."""
+        contact = response.get("Contact") or response.get("m")
+        uri = sip.contact_uri(contact)
+        call.dialog_contact = uri
+        if not uri:
+            call.contact_uri = None
+            call.contact_host = None
+            call.contact_port = None
+            call.event("state",
+                       "200 无 Contact 头；2xx ACK/BYE 回退到原 INVITE 接收端")
+            return
+        call.contact_uri = uri
+        host_port = sip.uri_host_port(uri)
+        if host_port is None:
+            call.contact_host = None
+            call.contact_port = None
+            call.event("state", f"Contact URI 无法解析 host:port: {uri!r}")
+            return
+        host, port = host_port
+        call.contact_host = host.strip("[]")
+        call.contact_port = port
+
+    async def _ensure_dialog_addr(self, call: Call) -> tuple[str, int]:
+        """Resolve (once per call) the Contact target to an IPv4 socket address.
+
+        A successfully resolved address is cached on the call and reused for
+        every ACK and the BYE -- resolution results never leak to other calls
+        or redials.  Failures are not cached so a later 200 retransmission can
+        trigger a fresh attempt.
+        """
+        if call.dialog_addr is not None:
+            return call.dialog_addr
+        host = call.contact_host
+        port = call.contact_port or 5060
+        if not host:
+            # No usable Contact: preserve the legacy behaviour of sending
+            # in-dialog requests to the original INVITE receiver.
+            if call.gateway_addr is None:
+                raise RuntimeError("no Contact and no gateway address")
+            call.dialog_addr = call.gateway_addr
+            return call.dialog_addr
+        try:
+            parsed = ipaddress.ip_address(host)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            if parsed.version != 4:
+                raise socket.gaierror(
+                    f"only IPv4 Contact targets are supported, got {host!r}")
+            addr = (host, port)
+        else:
+            addr = await self.resolve_contact(host, port)
+            if ipaddress.ip_address(addr[0]).version != 4:
+                raise socket.gaierror(f"resolver returned non-IPv4 address {addr[0]}")
+        call.dialog_addr = addr
+        call.contact_resolve_error = None
+        call.contact_resolved_at = time.time()
+        call.event("state",
+                   f"Contact 解析成功 {host}:{port} -> {addr[0]}:{addr[1]}（仅用于呼叫 {call.call_no}）",
+                   to_addr=f"{addr[0]}:{addr[1]}")
+        return addr
+
+    def _schedule_delivery_pump(self, call: Call) -> None:
+        """Kick the per-call ACK/BYE delivery pump (async, non-blocking)."""
+        task = asyncio.create_task(self._delivery_pump(call))
+        self._pump_tasks.add(task)
+        task.add_done_callback(self._pump_tasks.discard)
+
+    async def _delivery_pump(self, call: Call) -> None:
+        """Drain queued 200 ACKs, then start the single gated BYE.
+
+        All work for one call is serialised by ``call.delivery_lock`` so that:
+        * each 200 copy is ACKed in arrival order to the Contact address;
+        * a DNS failure leaves the ACK jobs queued and records the error;
+        * the BYE is sent to the same address only after the first ACK is out.
+        """
+        try:
+            async with call.delivery_lock:
+                try:
+                    addr = await self._ensure_dialog_addr(call)
+                except Exception as exc:  # resolution failure: retain pending
+                    call.contact_resolve_error = f"{type(exc).__name__}: {exc}"
+                    call.event(
+                        "state",
+                        f"Contact 主机解析失败 {call.contact_host!r}: {exc}；"
+                        f"{call.ack_pending} 份 ACK 保留待发，"
+                        "等待同一对话的 200 再次到达时重试",
+                    )
+                    log.warning("call %s Contact resolution failed: %s",
+                                call.call_no, exc)
+                    return
+
+                while call.pending_ack_responses:
+                    response = call.pending_ack_responses[0]
+                    self._send_ack_2xx(call, response, addr)
+                    call.pending_ack_responses.pop(0)
+
+                if call.hung_up and call.bye_count == 0 and call.ack_count > 0:
+                    self._send_bye(call, addr)
+        except Exception:
+            log.exception("delivery pump failed for call %s", call.call_no)
+
+    def _send_ack_2xx(self, call: Call, response: sip.SipMessage,
+                      addr: tuple[str, int]) -> None:
         ack = sip.make_ack_for_2xx(
             response,
             advertise_host=self.config.advertise_host,
             advertise_port=self.advertise_port,
+            cseq_num=call.invite_cseq,
         )
         ack.add_header("X-Seat-Call", str(call.call_no))
         ack.set_header("Content-Length", "0")
         call.ack_count += 1
-        self._send(ack, call=call)
-        log.info("call %s ACK sent for 2xx (ack #%s)", call.call_no, call.ack_count)
+        self._send(ack, addr=addr, call=call)
+        log.info("call %s ACK #%s for 2xx sent to Contact %s (CSeq %s ACK)",
+                 call.call_no, call.ack_count, addr, call.invite_cseq)
 
     def _ack_non_2xx(self, call: Call, response: sip.SipMessage) -> None:
         ack = sip.SipMessage(is_request=True, method="ACK", uri=call.invite_uri)
@@ -307,17 +494,26 @@ class Dialer:
         ack.add_header("X-Seat-Call", str(call.call_no))
         ack.add_header("Content-Length", "0")
         call.ack_count += 1
-        self._send(ack, call=call)
-        log.info("call %s ACK sent for %s (ack #%s)",
-                 call.call_no, response.status_code, call.ack_count)
+        # ACK for a non-2xx final is part of the original INVITE transaction:
+        # it goes back to the original INVITE receiver (the gateway).
+        self._send(ack, addr=call.gateway_addr, call=call)
+        log.info("call %s ACK sent for %s to gateway %s (ack #%s)",
+                 call.call_no, response.status_code, call.gateway_addr, call.ack_count)
 
-    def _send_bye(self, call: Call) -> None:
+    def _send_bye(self, call: Call, addr: tuple[str, int] | None = None) -> None:
         if call.bye_count > 0:
             return  # one BYE per dialog, no matter how often 200 is repeated
         response = call.final_response
         if response is None:
             raise RuntimeError("BYE requires the INVITE final response")
-        target = sip.contact_uri(response.get("Contact")) \
+        if addr is None:
+            addr = call.dialog_addr or call.gateway_addr
+        if addr is None:
+            raise RuntimeError("BYE destination unresolved")
+        # Request-URI is the dialog Contact (same target the 2xx ACKs used);
+        # the UDP packet itself is sent to the resolved ``addr``.
+        target = call.contact_uri \
+            or sip.contact_uri(response.get("Contact")) \
             or sip.contact_uri(response.get("To")) \
             or call.dialog_contact or call.invite_uri
         cseq_num = call.invite_cseq + 1
@@ -339,9 +535,10 @@ class Dialer:
         call.bye_cseq = cseq_num
         call.bye_branch = branch
         call.state = "bye_pending"
-        call.event("state", "bye_pending")
-        self._send(bye, call=call)
-        log.info("call %s BYE sent (bye #%s)", call.call_no, call.bye_count)
+        call.event("state", f"bye_pending -> Contact {addr[0]}:{addr[1]}")
+        self._send(bye, addr=addr, call=call)
+        log.info("call %s BYE sent to Contact %s (bye #%s)",
+                 call.call_no, addr, call.bye_count)
 
     # ------------------------------------------------------------------ inbound
     def on_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
@@ -425,41 +622,42 @@ class Dialer:
                 call.state = "ringing"
             return
 
-        if call.final_received:
-            # A final response was already handled (phone retransmitted it).
-            if status == 200:
-                self._ack_2xx(call, message)  # retransmitted 2xx must be ACKed
-                if call.hung_up and call.bye_count == 0:
-                    call.final_response = message
-                    self._send_bye(call)
-            else:
-                self._ack_non_2xx(call, message)
-            log.info("call %s duplicate final response %s", call.call_no, status)
-            return
-
-        call.final_received = True
-        call.final_response = message
-        call.dialog_contact = sip.contact_uri(message.get("Contact"))
-
         if status == 200:
-            self._ack_2xx(call, message)
-            if call.hung_up:
-                # Race: the phone answered although the seat cancelled.
-                self._send_bye(call)
-            else:
-                call.state = "answered"
-                call.event("state", "answered")
-            log.info("call %s answered (200)", call.call_no)
+            # Every 2xx for this dialog -- the first answer and every
+            # retransmission -- is ACKed separately to the Contact address.
+            # Delivery is asynchronous (Contact hostname resolution) and
+            # serialised per call by the pump; failures keep the ACK queued
+            # and a later 200 retransmission retries the whole backlog.
+            if not call.final_received:
+                call.final_received = True
+                call.final_response = message
+                if not call.hung_up:
+                    call.state = "answered"
+                    call.event("state", "answered")
+                else:
+                    call.event("state", "200 到达时呼叫已挂断：ACK 后补发一次 BYE")
+            self._learn_contact(call, message)
+            call.pending_ack_responses.append(message)
+            self._schedule_delivery_pump(call)
+            log.info("call %s INVITE 200 (final_seen=%s, queued ACKs=%s)",
+                     call.call_no, call.final_received, call.ack_pending)
             return
 
+        # Non-2xx final response (487/486/603 ...): ACK on the original
+        # INVITE transaction destination (the gateway), no dialog/BYE.
         self._ack_non_2xx(call, message)
-        if status == 487 or call.cancel_sent:
-            call.state = "ended"
+        if not call.final_received:
+            call.final_received = True
+            call.final_response = message
+            if status == 487 or call.cancel_sent:
+                call.state = "ended"
+            else:
+                call.state = "failed"
+            call.event("state", call.state)
+            self._free_seat(call)
         else:
-            call.state = "failed"
-        call.event("state", call.state)
-        self._free_seat(call)
-        log.info("call %s INVITE final %s -> %s", call.call_no, status, call.state)
+            log.info("call %s duplicate non-2xx final %s ACKed",
+                     call.call_no, status)
 
 
 class _DialerProtocol(asyncio.DatagramProtocol):

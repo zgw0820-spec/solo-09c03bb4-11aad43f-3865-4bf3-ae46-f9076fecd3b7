@@ -31,6 +31,11 @@ class PhoneConfig:
     answer_after_cancel: bool = False    # hoop: 200 arrives despite CANCEL
     cancel_response_status: int = 200    # 200 expected; >299 exercises errors
     bye_response_status: int = 200
+    # Contact address advertised in 200s.  In the gateway/extension topology
+    # this points at the separate answering endpoint (e.g. "extension:5060"),
+    # not at this mock itself.  contact_port 0 -> this socket's bound port.
+    contact_host: str = "127.0.0.1"
+    contact_port: int = 0
 
 
 @dataclass
@@ -76,11 +81,15 @@ class PhoneCall:
 
 class MockPhone:
     def __init__(self, config: PhoneConfig, *, host: str = "0.0.0.0",
-                 port: int = 5060, contact_host: str = "127.0.0.1") -> None:
+                 port: int = 5060, contact_host: str | None = None,
+                 contact_port: int | None = None) -> None:
         self.config = config
+        if contact_host is not None:
+            config.contact_host = contact_host
+        if contact_port is not None:
+            config.contact_port = contact_port
         self.host = host
         self.port = port
-        self.contact_host = contact_host
         self.transport: asyncio.DatagramTransport | None = None
         self.calls: dict[str, PhoneCall] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -150,15 +159,34 @@ class MockPhone:
             self._on_cancel(message, addr, call_id)
             return
         if message.method == "ACK":
-            self._on_ack(message, call_id)
+            self._on_ack(message, addr, call_id, call_no)
             return
         if message.method == "BYE":
-            self._on_bye(message, addr, call_id)
+            self._on_bye(message, addr, call_id, call_no)
             return
         self._reply_simple(message, addr, 501)
 
     def _get(self, call_id: str) -> PhoneCall | None:
         return self.calls.get(call_id)
+
+    def _register_orphan(self, message: sip.SipMessage, addr: tuple[str, int],
+                         call_no: int, call_id: str) -> PhoneCall:
+        """Record an in-dialog request (ACK/BYE) for a dialog this endpoint
+        never saw the INVITE for.
+
+        In the gateway/extension topology the answering endpoint only receives
+        the 2xx ACKs and the BYE (the INVITE/CANCEL went to the gateway), so
+        these must still be logged and the BYE answered.
+        """
+        key = call_id or f"orphan-{call_no}-{id(message)}"
+        call = PhoneCall(
+            call_no=call_no, call_id=key, invite=message, source=addr,
+            to_tag=sip.header_tag(message.get("To")) or sip.make_tag(),
+        )
+        self.calls[key] = call
+        log.info("phone: orphan %s for seat call %s at %s",
+                 message.method, call_no, addr)
+        return call
 
     def _reply_simple(self, message: sip.SipMessage, addr, status: int) -> None:
         response = sip.make_response(message, status, to_tag=sip.header_tag(message.get("To")))
@@ -201,7 +229,8 @@ class MockPhone:
             phone_call.invite, 180, to_tag=phone_call.to_tag), phone_call)
 
     def _contact(self, call_id: str) -> str:  # noqa: ARG002 - Contact per call
-        return f"<sip:phone@{self.contact_host}:{self.port}>"
+        port = self.config.contact_port or self.port
+        return f"<sip:phone@{self.config.contact_host}:{port}>"
 
     async def _send_provisional(self, call: PhoneCall) -> None:
         if call.final_sent or call.canceled:
@@ -278,25 +307,24 @@ class MockPhone:
             call.invite, 487, to_tag=call.to_tag), call)
         log.info("phone: 487 Request Terminated for seat call %s", call.call_no)
 
-    def _on_ack(self, message, call_id) -> None:
+    def _on_ack(self, message, addr, call_id, call_no) -> None:
         call = self._get(call_id)
         if call is None:
-            return
+            call = self._register_orphan(message, addr, call_no, call_id)
         call.record(message)
-        log.info("phone: ACK for seat call %s (CSeq %s)",
-                 call.call_no, message.get("CSeq"))
+        log.info("phone: ACK for seat call %s (CSeq %s) at %s",
+                 call.call_no, message.get("CSeq"), addr)
 
-    def _on_bye(self, message, addr, call_id) -> None:
+    def _on_bye(self, message, addr, call_id, call_no) -> None:
         call = self._get(call_id)
         if call is None:
-            self._reply_simple(message, addr, 481)
-            return
+            call = self._register_orphan(message, addr, call_no, call_id)
         call.record(message)
         call.ended = True
         status = self.config.bye_response_status
-        response = sip.make_response(message, status, to_tag=call.to_tag)
-        if self.transport is not None:
-            self.transport.sendto(response.to_bytes(), addr)
+        response = sip.make_response(message, status,
+                                     to_tag=sip.header_tag(message.get("To")))
+        self._send_to(response, call)
         log.info("phone: BYE for seat call %s -> %s", call.call_no, status)
 
     # ------------------------------------------------------------------ HTTP helpers

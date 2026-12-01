@@ -21,6 +21,8 @@ class ScenarioRequest(BaseModel):
     final_after_cancel_delay: float | None = None
     cancel_response_status: int | None = None
     bye_response_status: int | None = None
+    contact_host: str | None = None
+    contact_port: int | None = None
 
 
 def config_from_env() -> PhoneConfig:
@@ -36,13 +38,14 @@ def config_from_env() -> PhoneConfig:
             os.environ.get("PHONE_CANCEL_FINAL_DELAY", "0.4")),
         cancel_response_status=int(os.environ.get("PHONE_CANCEL_STATUS", "200")),
         bye_response_status=int(os.environ.get("PHONE_BYE_STATUS", "200")),
+        contact_host=os.environ.get("PHONE_CONTACT_HOST", "127.0.0.1"),
+        contact_port=int(os.environ.get("PHONE_CONTACT_PORT", "0")),
     )
 
 
 phone = MockPhone(config_from_env(),
                   host=os.environ.get("PHONE_SIP_HOST", "0.0.0.0"),
-                  port=int(os.environ.get("PHONE_SIP_PORT", "5060")),
-                  contact_host=os.environ.get("PHONE_CONTACT_HOST", "127.0.0.1"))
+                  port=int(os.environ.get("PHONE_SIP_PORT", "5060")))
 
 # The HTTP server and SIP socket share one loop; /scenario mutates phone.config
 # between calls, /reset gives each test a clean slate.

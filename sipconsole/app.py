@@ -106,7 +106,7 @@ def create_app(dialer: Dialer | None = None) -> FastAPI:
 
     @app.get("/calls/{call_no}/phone-signals")
     async def phone_signals(call_no: int):
-        """What the mock phone actually received for this call (its log)."""
+        """What the original INVITE receiver (gateway mock) actually received."""
         if dialer.get_call(call_no) is None:
             raise HTTPException(status_code=404,
                                 detail={"error": "unknown_call"})
@@ -119,8 +119,31 @@ def create_app(dialer: Dialer | None = None) -> FastAPI:
                 status_code=502,
                 detail={"error": "phone_unreachable", "message": str(exc)},
             )
-        return {"call_no": call_no,
+        return {"call_no": call_no, "endpoint": "gateway",
                 "phone_received": response.json()["received"]}
+
+    @app.get("/calls/{call_no}/extension-signals")
+    async def extension_signals(call_no: int):
+        """What the Contact answering endpoint (extension mock) received.
+
+        With no Record-Route, 2xx ACKs and the BYE are sent straight to the
+        Contact address, so this log is where those signals must appear.
+        """
+        if dialer.get_call(call_no) is None:
+            raise HTTPException(status_code=404,
+                                detail={"error": "unknown_call"})
+        base = os.environ.get("EXTENSION_HTTP_URL", "http://extension:8080")
+        url = base.rstrip("/") + "/received"
+        try:
+            response = await http_client.get(url, params={"call_no": call_no})
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail={"error": "extension_unreachable", "message": str(exc)},
+            )
+        return {"call_no": call_no, "endpoint": "extension",
+                "extension_received": response.json()["received"]}
 
     return app
 
